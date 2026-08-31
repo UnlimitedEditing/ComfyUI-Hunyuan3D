@@ -59,6 +59,93 @@ class Hy3DLoadImageFromURL:
         return (image, mask)
 
 
+class Hy3DLoadImageBatchFromURLList:
+    """
+    Load an arbitrary number of images from a newline-separated list of URLs and
+    return them as a single batched IMAGE tensor. Built for scene-reconstruction
+    workflows (e.g. HunyuanWorld-Mirror) that take a variable-length image
+    sequence rather than a fixed number of named views -- unlike
+    Hy3DLoadImageFromURL's single-slot design (built for Hunyuan3D's fixed
+    front/left/back/right conditioning), Graydient's field_mapping can only
+    expose a fixed number of named fields, so this collapses "however many
+    images you have" into one multiline STRING field instead of forcing a
+    hardcoded slot count.
+
+    Images are resized (not cropped) to a common square size before batching,
+    since torch.cat requires matching dimensions and source URLs may point to
+    differently-sized images. Downstream preprocessing nodes (e.g.
+    PreprocessImagesForHWM) still run their own resize/crop afterward -- this
+    is just what makes batching possible at all, not a substitute for it.
+    """
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "urls": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "tooltip": "One image URL per line. Blank lines are ignored."
+                }),
+                "resize_to": ("INT", {"default": 518, "min": 64, "max": 4096, "step": 2}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    FUNCTION = "load_batch"
+    CATEGORY = "Hunyuan3D"
+
+    def load_batch(self, urls, resize_to):
+        import requests
+
+        url_list = [line.strip() for line in urls.splitlines() if line.strip()]
+        if not url_list:
+            raise ValueError("Hy3DLoadImageBatchFromURLList: no URLs provided (urls field is empty)")
+
+        frames = []
+        for url in url_list:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            img = Image.open(BytesIO(response.content)).convert("RGB")
+            img = img.resize((resize_to, resize_to), Image.LANCZOS)
+            arr = np.array(img).astype(np.float32) / 255.0
+            frames.append(arr)
+
+        batch = np.stack(frames, axis=0)  # [N, H, W, 3]
+        return (torch.from_numpy(batch),)
+
+
+class Hy3DLoadMeshFromURL:
+    """Load a mesh (glb/obj/ply/stl/3mf/dae) directly from a URL as a TRIMESH, for chaining
+    Graydient jobs together (e.g. shape-stage GLB output -> texture-stage mesh input) without
+    a local-file round trip."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "url": ("STRING", {"default": ""}),
+            }
+        }
+
+    RETURN_TYPES = ("TRIMESH",)
+    RETURN_NAMES = ("trimesh",)
+    FUNCTION = "load"
+    CATEGORY = "Hunyuan3D"
+    DESCRIPTION = "Downloads a mesh file from a URL and loads it as a trimesh object."
+
+    def load(self, url):
+        import requests
+
+        response = requests.get(url.strip(), timeout=60)
+        response.raise_for_status()
+
+        file_type = Path(url.split("?")[0]).suffix.lstrip(".").lower() or "glb"
+        loaded = Trimesh.load(BytesIO(response.content), file_type=file_type, force="mesh")
+        return (loaded,)
+
+
 class Hy3DMeshToTrimesh:
     @classmethod
     def INPUT_TYPES(s):
@@ -158,18 +245,22 @@ class Hy3DSaveTrimesh:
 
 NODE_CLASS_MAPPINGS = {
     "Hy3DLoadImageFromURL": Hy3DLoadImageFromURL,
+    "Hy3DLoadImageBatchFromURLList": Hy3DLoadImageBatchFromURLList,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Hy3DLoadImageFromURL": "Load Image From URL (Hunyuan3D)",
+    "Hy3DLoadImageBatchFromURLList": "Load Image Batch From URL List (Hunyuan3D)",
 }
 
 if _MESH_AVAILABLE:
     NODE_CLASS_MAPPINGS.update({
+        "Hy3DLoadMeshFromURL": Hy3DLoadMeshFromURL,
         "Hy3DMeshToTrimesh": Hy3DMeshToTrimesh,
         "Hy3DUVUnwrapMesh": Hy3DUVUnwrapMesh,
         "Hy3DSaveTrimesh": Hy3DSaveTrimesh,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
+        "Hy3DLoadMeshFromURL": "Load Mesh From URL",
         "Hy3DMeshToTrimesh": "Mesh to Trimesh",
         "Hy3DUVUnwrapMesh": "UV Unwrap Mesh",
         "Hy3DSaveTrimesh": "Save Trimesh",
