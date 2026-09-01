@@ -111,7 +111,10 @@ class Hy3DBatchImagesSkippingBlanks:
     CATEGORY = "Hunyuan3D"
 
     def batch(self, **kwargs):
+        import torch.nn.functional as F
+
         frames = []
+        target_hw = None
         for i in range(1, 11):
             img = kwargs.get(f"image{i}")
             if img is None:
@@ -119,8 +122,44 @@ class Hy3DBatchImagesSkippingBlanks:
             for frame in img:  # img: [B, H, W, C]; usually B=1 per loader
                 frame_np = frame.detach().cpu().numpy()
                 is_blank = np.allclose(frame_np, 1.0, atol=1e-4)
-                if not is_blank:
-                    frames.append(frame.unsqueeze(0))
+                if is_blank:
+                    continue
+
+                frame_hw = (frame.shape[0], frame.shape[1])
+                if target_hw is None:
+                    target_hw = frame_hw
+                elif frame_hw != target_hw:
+                    # torch.cat requires every frame to share H/W -- real-world
+                    # multi-photo scene input (e.g. several phone photos of the
+                    # same scene from different angles) is rarely all identical
+                    # resolution. Confirmed live: 9 sample photos hit
+                    # "Expected size 704 but got size 752" here.
+                    #
+                    # Scale-to-cover + center-crop (like CSS object-fit: cover),
+                    # NOT a plain stretch to target_hw -- a straight resize would
+                    # distort aspect ratio per photo, which matters here since the
+                    # model reads perspective/parallax cues from these images to
+                    # estimate geometry; warping one photo's proportions relative
+                    # to the others would feed it a wrong effective field of view
+                    # for that view. Scaling to cover and cropping the overflow
+                    # keeps every photo's true aspect ratio intact and only loses
+                    # the outer edges, same trade-off framing photos this way
+                    # always makes.
+                    th, tw = target_hw
+                    fh, fw = frame_hw
+                    scale = max(th / fh, tw / fw)
+                    scaled_h, scaled_w = round(fh * scale), round(fw * scale)
+
+                    chw = frame.permute(2, 0, 1).unsqueeze(0)  # [1, C, H, W]
+                    chw = F.interpolate(chw, size=(scaled_h, scaled_w), mode="bilinear", align_corners=False)
+
+                    top = (scaled_h - th) // 2
+                    left = (scaled_w - tw) // 2
+                    chw = chw[:, :, top:top + th, left:left + tw]
+
+                    frame = chw.squeeze(0).permute(1, 2, 0)
+
+                frames.append(frame.unsqueeze(0))
 
         if not frames:
             raise ValueError(
