@@ -39,16 +39,37 @@ class Hy3DLoadImageFromURL:
     def load(self, url):
         import requests
 
-        if not url.strip():
+        value = (url or "").strip()
+        if not value:
             blank = np.ones((512, 512, 3), dtype=np.float32)
             image = torch.from_numpy(blank).unsqueeze(0)
             mask = torch.zeros((1, 512, 512), dtype=torch.float32)
             return (image, mask)
 
-        response = requests.get(url.strip(), timeout=30)
-        response.raise_for_status()
+        if value.lower().startswith(("http://", "https://")):
+            response = requests.get(value, timeout=30)
+            response.raise_for_status()
+            img_bytes = response.content
+        else:
+            # Graydient's numbered image1..image9 field slots don't pass the raw
+            # URL through the way init_image_url does -- confirmed live
+            # (2026-09-01): Graydient downloads the URL server-side itself and
+            # hands this node a generated filename instead, e.g.
+            # "image6__4aa48107e2f2a30c7ace932d0988c895.png", already staged into
+            # ComfyUI's input/ directory. A bare "imageN_url" field name does not
+            # exist on Graydient's side (confirmed by the user) -- this local-file
+            # fallback is the actual fix, not a different field name.
+            input_dir = folder_paths.get_input_directory()
+            local_path = os.path.join(input_dir, value)
+            if not os.path.isfile(local_path):
+                raise FileNotFoundError(
+                    f"Hy3DLoadImageFromURL: '{value}' is neither an http(s) URL nor "
+                    f"a file staged in {input_dir}"
+                )
+            with open(local_path, "rb") as f:
+                img_bytes = f.read()
 
-        img = Image.open(BytesIO(response.content)).convert("RGBA")
+        img = Image.open(BytesIO(img_bytes)).convert("RGBA")
         arr = np.array(img).astype(np.float32) / 255.0
 
         # IMAGE: [1, H, W, 3] RGB float32 0–1
