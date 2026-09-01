@@ -59,6 +59,58 @@ class Hy3DLoadImageFromURL:
         return (image, mask)
 
 
+class Hy3DBatchImagesSkippingBlanks:
+    """
+    Combine up to 10 optional single images into one batch, automatically
+    dropping any that match Hy3DLoadImageFromURL's blank-placeholder signature
+    (a constant pure-white frame it returns when its url widget was left
+    empty). Built specifically for Graydient's fixed init_image_url/image1..
+    image9 field system: "leave this slot unused" is expressed there as an
+    empty URL string, not by disconnecting the node from the graph -- so an
+    unused slot still arrives as a real, fully-connected IMAGE tensor, and has
+    to be filtered by *content*, not by wiring. Feeding blank frames straight
+    into a multiview reconstruction model (as if they were real, unrelated
+    observations of the same scene) measurably hurts results, especially when
+    only 1-2 of the 10 slots are actually filled in.
+
+    Requires at least one non-blank image; raises if every supplied slot was
+    either left disconnected or was blank.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+            "optional": {f"image{i}": ("IMAGE", {"tooltip": f"Slot {i} of up to 10. Leave disconnected, or feed a blank Hy3DLoadImageFromURL placeholder, to skip it."}) for i in range(1, 11)},
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    FUNCTION = "batch"
+    CATEGORY = "Hunyuan3D"
+
+    def batch(self, **kwargs):
+        frames = []
+        for i in range(1, 11):
+            img = kwargs.get(f"image{i}")
+            if img is None:
+                continue
+            for frame in img:  # img: [B, H, W, C]; usually B=1 per loader
+                frame_np = frame.detach().cpu().numpy()
+                is_blank = np.allclose(frame_np, 1.0, atol=1e-4)
+                if not is_blank:
+                    frames.append(frame.unsqueeze(0))
+
+        if not frames:
+            raise ValueError(
+                "Hy3DBatchImagesSkippingBlanks: every supplied image slot was "
+                "either disconnected or blank (empty URL) -- at least one real "
+                "image is required."
+            )
+
+        return (torch.cat(frames, dim=0),)
+
+
 class Hy3DLoadImageBatchFromURLList:
     """
     Load an arbitrary number of images from a newline-separated list of URLs and
@@ -245,10 +297,12 @@ class Hy3DSaveTrimesh:
 
 NODE_CLASS_MAPPINGS = {
     "Hy3DLoadImageFromURL": Hy3DLoadImageFromURL,
+    "Hy3DBatchImagesSkippingBlanks": Hy3DBatchImagesSkippingBlanks,
     "Hy3DLoadImageBatchFromURLList": Hy3DLoadImageBatchFromURLList,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Hy3DLoadImageFromURL": "Load Image From URL (Hunyuan3D)",
+    "Hy3DBatchImagesSkippingBlanks": "Batch Images Skipping Blanks (Hunyuan3D)",
     "Hy3DLoadImageBatchFromURLList": "Load Image Batch From URL List (Hunyuan3D)",
 }
 
